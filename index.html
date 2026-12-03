@@ -359,6 +359,31 @@
                   Delete Photos
                 </button>
               </div>
+
+              <div class="download-fallback" id="download-fallback" hidden>
+                <p class="download-fallback-note" id="download-fallback-note">
+                  Tap and hold the strip image to save it, or use the buttons below.
+                </p>
+                <div class="download-fallback-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-share-fallback" hidden>
+                    Share / Save Image
+                  </button>
+                  <a
+                    id="download-fallback-link"
+                    class="btn btn-secondary btn-sm"
+                    target="_blank"
+                    rel="noopener"
+                  >
+                    Open Strip Image
+                  </a>
+                </div>
+                <img
+                  id="download-fallback-img"
+                  class="download-fallback-img"
+                  alt="Saveable SnapBooth photostrip"
+                  hidden
+                >
+              </div>
             </div>
           </div>
         </div>

@@ -1,7 +1,7 @@
 /**
- * SnapBooth application entry point (Phase 3: Camera Integration).
- * Manages UI navigation, camera session lifecycle, 4-shot capture coordination,
- * and in-memory frame preview without IndexedDB or network uploads.
+ * SnapBooth application entry point.
+ * Orchestrates UI navigation, camera capture, fast preview filtering,
+ * IndexedDB 24-hour session recovery, and mobile/desktop photostrip saving.
  */
 
 import {
@@ -13,7 +13,8 @@ import {
 } from './camera.js';
 import {
   SUPPORTED_FILTERS,
-  applyFilterToFrames,
+  applyFilterToPreviewFrames,
+  buildPreviewBaseFrames,
   captureVideoFrame,
   composePhotoboothStrip,
   getFilterLabel,
@@ -29,9 +30,12 @@ import {
   updateSession,
 } from './storage.js';
 import {
+  buildShareFile,
+  canShareFile,
   delay,
   registerUnloadCleanup,
   revokeObjectUrlSafe,
+  saveStripToDevice,
   validateAllowlist,
 } from './utils.js';
 
@@ -46,16 +50,20 @@ const uiState = {
   sessionId: null,
   sessionExpiresAt: null,
   capturedFrames: [],
+  previewBaseFrames: [],
+  previewCache: new Map(),
   filteredFrames: [],
   filterRequestId: 0,
+  filterRafId: null,
+  composedStrip: null,
+  composeInFlight: null,
+  isDownloading: false,
   toastTimerId: null,
   flashTimerId: null,
-  downloadCleanupTimerId: null,
-  pendingDownloadUrl: null,
 };
 
 /**
- * Clear UI feedback timers cleanly.
+ * Clear pending UI animation/toast timers cleanly.
  */
 function clearUiTimers() {
   if (uiState.toastTimerId !== null) {
@@ -66,14 +74,85 @@ function clearUiTimers() {
     window.clearTimeout(uiState.flashTimerId);
     uiState.flashTimerId = null;
   }
-  if (uiState.downloadCleanupTimerId !== null) {
-    window.clearTimeout(uiState.downloadCleanupTimerId);
-    uiState.downloadCleanupTimerId = null;
+  if (uiState.filterRafId !== null) {
+    window.cancelAnimationFrame(uiState.filterRafId);
+    uiState.filterRafId = null;
   }
-  if (uiState.pendingDownloadUrl) {
-    revokeObjectUrlSafe(uiState.pendingDownloadUrl);
-    uiState.pendingDownloadUrl = null;
+}
+
+/**
+ * Revoke and clear any cached composed photostrip export.
+ */
+function clearComposedStrip() {
+  uiState.composeInFlight = null;
+  if (uiState.composedStrip) {
+    revokeObjectUrlSafe(uiState.composedStrip.objectUrl);
+    uiState.composedStrip = null;
   }
+  hideDownloadFallback();
+}
+
+/**
+ * Hide and reset the mobile save fallback container.
+ */
+function hideDownloadFallback() {
+  const box = document.getElementById('download-fallback');
+  const link = document.getElementById('download-fallback-link');
+  const img = document.getElementById('download-fallback-img');
+  const shareBtn = document.getElementById('btn-share-fallback');
+
+  if (box) {
+    box.hidden = true;
+  }
+  if (link instanceof HTMLAnchorElement) {
+    link.removeAttribute('href');
+  }
+  if (img instanceof HTMLImageElement) {
+    img.removeAttribute('src');
+    img.hidden = true;
+  }
+  if (shareBtn instanceof HTMLButtonElement) {
+    shareBtn.hidden = true;
+  }
+}
+
+/**
+ * Reveal the mobile-friendly fallback save controls pointing to the persisted strip Blob URL.
+ * @param {{ objectUrl: string, fileName: string }} strip
+ * @param {{ showImage: boolean, canShare: boolean, noteText: string }} options
+ */
+function showDownloadFallback(strip, options) {
+  const box = document.getElementById('download-fallback');
+  const note = document.getElementById('download-fallback-note');
+  const link = document.getElementById('download-fallback-link');
+  const img = document.getElementById('download-fallback-img');
+  const shareBtn = document.getElementById('btn-share-fallback');
+
+  if (!box) {
+    return;
+  }
+
+  if (note) {
+    note.textContent = options.noteText;
+  }
+  if (link instanceof HTMLAnchorElement) {
+    link.href = strip.objectUrl;
+    link.download = strip.fileName;
+  }
+  if (img instanceof HTMLImageElement) {
+    if (options.showImage) {
+      img.src = strip.objectUrl;
+      img.hidden = false;
+    } else {
+      img.removeAttribute('src');
+      img.hidden = true;
+    }
+  }
+  if (shareBtn instanceof HTMLButtonElement) {
+    shareBtn.hidden = !options.canShare;
+  }
+
+  box.hidden = false;
 }
 
 /**
@@ -97,7 +176,7 @@ function showToast(message) {
     toastEl.hidden = true;
     toastEl.textContent = '';
     uiState.toastTimerId = null;
-  }, 3200);
+  }, 3400);
 }
 
 /**
@@ -170,14 +249,32 @@ function renderCapturedFrames(frames) {
 }
 
 /**
- * Release all in-memory captured & filtered frame Object URLs and clear preview images.
+ * Release all cached filtered preview URLs across every filter slot.
+ */
+function clearPreviewCache() {
+  for (const frames of uiState.previewCache.values()) {
+    releaseFilteredFrames(frames);
+  }
+  uiState.previewCache.clear();
+  uiState.previewBaseFrames = [];
+  uiState.filteredFrames = [];
+}
+
+/**
+ * Release all in-memory captured, cached, and composed Object URLs and clear preview images.
  * Does not erase IndexedDB storage so sessions survive page refresh or browser restart.
  */
 function clearCapturedSession() {
   uiState.filterRequestId += 1;
+  if (uiState.filterRafId !== null) {
+    window.cancelAnimationFrame(uiState.filterRafId);
+    uiState.filterRafId = null;
+  }
+
   uiState.sessionId = null;
   uiState.sessionExpiresAt = null;
-  uiState.filteredFrames = releaseFilteredFrames(uiState.filteredFrames);
+  clearComposedStrip();
+  clearPreviewCache();
   uiState.capturedFrames = releaseCapturedFrames(uiState.capturedFrames);
   renderCapturedFrames([]);
   updateCaptureProgress(0);
@@ -352,6 +449,49 @@ async function enterCameraScreen() {
 }
 
 /**
+ * Pre-compose the full-resolution photostrip when entering Result so tapping Download
+ * keeps user gesture activation intact on iPhone Safari and Android Chrome.
+ * @param {string} filterId
+ * @returns {Promise<{ blob: Blob, objectUrl: string, fileName: string, filter: string }>}
+ */
+function prepareComposedStrip(filterId) {
+  if (uiState.composedStrip && uiState.composedStrip.filter === filterId) {
+    return Promise.resolve(uiState.composedStrip);
+  }
+  if (uiState.composeInFlight && uiState.composeInFlight.filter === filterId) {
+    return uiState.composeInFlight.promise;
+  }
+
+  const sourceFrames = uiState.capturedFrames;
+  const promise = composePhotoboothStrip(sourceFrames, { filter: filterId })
+    .then((strip) => {
+      if (uiState.capturedFrames !== sourceFrames || uiState.selectedFilter !== filterId) {
+        revokeObjectUrlSafe(strip.objectUrl);
+        return null;
+      }
+
+      if (uiState.composedStrip && uiState.composedStrip.objectUrl !== strip.objectUrl) {
+        revokeObjectUrlSafe(uiState.composedStrip.objectUrl);
+      }
+
+      const entry = {
+        ...strip,
+        fileName: `snapbooth-strip-${filterId}.png`,
+      };
+      uiState.composedStrip = entry;
+      return entry;
+    })
+    .finally(() => {
+      if (uiState.composeInFlight?.promise === promise) {
+        uiState.composeInFlight = null;
+      }
+    });
+
+  uiState.composeInFlight = { filter: filterId, promise };
+  return promise;
+}
+
+/**
  * Synchronize visible screen section, camera lifecycle, and header step indicator.
  * @param {string} targetScreen
  */
@@ -392,6 +532,14 @@ function navigateTo(targetScreen) {
       return;
     }
     void syncSessionUpdate({ screenState: validScreen });
+  }
+
+  if (validScreen === 'result' && uiState.capturedFrames.length > 0) {
+    void prepareComposedStrip(uiState.selectedFilter).catch(() => {
+      // Errors are surfaced cleanly if the user taps Download.
+    });
+  } else if (validScreen !== 'result') {
+    hideDownloadFallback();
   }
 
   const activeHeading = document.querySelector(
@@ -474,8 +622,15 @@ async function startCaptureSequence() {
     });
 
     uiState.capturedFrames = frames;
-    uiState.filteredFrames = await applyFilterToFrames(frames, uiState.selectedFilter);
-    renderCapturedFrames(uiState.filteredFrames);
+    uiState.previewBaseFrames = await buildPreviewBaseFrames(frames);
+    const initialFiltered = await applyFilterToPreviewFrames(
+      uiState.previewBaseFrames,
+      frames,
+      uiState.selectedFilter
+    );
+    uiState.previewCache.set(uiState.selectedFilter, initialFiltered);
+    uiState.filteredFrames = initialFiltered;
+    renderCapturedFrames(initialFiltered);
 
     try {
       const saved = await saveSession({
@@ -531,26 +686,12 @@ async function syncSessionUpdate(updates) {
 }
 
 /**
- * Apply the selected filter to preserved original photographs using the Canvas API
- * (and update placeholder state when no photographs have been captured yet).
- * @param {string} filterId
- * @param {{ persist?: boolean }} [options]
+ * Synchronize filter pill UI state and labels immediately upon tap.
+ * @param {string} validFilter
  */
-async function applyFilterPreview(filterId, options = {}) {
-  const validFilter = validateAllowlist(filterId, SUPPORTED_FILTERS);
-  if (!validFilter) {
-    return;
-  }
-
-  const persist = options.persist ?? true;
-  if (persist && isActiveSessionExpired()) {
-    handleExpiredSession();
-    return;
-  }
-
+function updateFilterSelectionUi(validFilter) {
   uiState.selectedFilter = validFilter;
   const label = getFilterLabel(validFilter);
-  const requestId = ++uiState.filterRequestId;
 
   const previewScope = document.getElementById('preview-filter-scope');
   const resultScope = document.getElementById('result-filter-scope');
@@ -576,25 +717,88 @@ async function applyFilterPreview(filterId, options = {}) {
     btn.classList.toggle('is-active', isActive);
     btn.setAttribute('aria-pressed', String(isActive));
   }
+}
+
+/**
+ * Apply the selected filter using downscaled preview buffers, requestAnimationFrame coalescing,
+ * and per-session caching so mobile filter switching stays fast and non-destructive.
+ * @param {string} filterId
+ * @param {{ persist?: boolean }} [options]
+ */
+async function applyFilterPreview(filterId, options = {}) {
+  const validFilter = validateAllowlist(filterId, SUPPORTED_FILTERS);
+  if (!validFilter) {
+    return;
+  }
+
+  const persist = options.persist ?? true;
+  if (persist && isActiveSessionExpired()) {
+    handleExpiredSession();
+    return;
+  }
+
+  if (uiState.composedStrip && uiState.composedStrip.filter !== validFilter) {
+    clearComposedStrip();
+  }
+
+  updateFilterSelectionUi(validFilter);
 
   if (uiState.capturedFrames.length === 0) {
     return;
   }
 
-  try {
-    const processedFrames = await applyFilterToFrames(uiState.capturedFrames, validFilter, {
-      isCancelled: () => requestId !== uiState.filterRequestId,
+  // Cancel any queued rAF filter task and invalidate older in-flight jobs.
+  const requestId = ++uiState.filterRequestId;
+  if (uiState.filterRafId !== null) {
+    window.cancelAnimationFrame(uiState.filterRafId);
+    uiState.filterRafId = null;
+  }
+
+  // Serve directly from session cache when already rendered.
+  const cachedFrames = uiState.previewCache.get(validFilter);
+  if (cachedFrames) {
+    uiState.filteredFrames = cachedFrames;
+    renderCapturedFrames(cachedFrames);
+    if (persist && uiState.sessionId) {
+      await syncSessionUpdate({ selectedFilter: validFilter });
+    }
+    return;
+  }
+
+  await new Promise((resolve) => {
+    uiState.filterRafId = window.requestAnimationFrame(() => {
+      uiState.filterRafId = null;
+      resolve();
     });
+  });
+
+  if (requestId !== uiState.filterRequestId) {
+    return;
+  }
+
+  try {
+    if (uiState.previewBaseFrames.length === 0) {
+      uiState.previewBaseFrames = await buildPreviewBaseFrames(uiState.capturedFrames);
+      if (requestId !== uiState.filterRequestId) {
+        return;
+      }
+    }
+
+    const processedFrames = await applyFilterToPreviewFrames(
+      uiState.previewBaseFrames,
+      uiState.capturedFrames,
+      validFilter,
+      { isCancelled: () => requestId !== uiState.filterRequestId }
+    );
 
     if (requestId !== uiState.filterRequestId) {
       releaseFilteredFrames(processedFrames);
       return;
     }
 
-    const previousFiltered = uiState.filteredFrames;
+    uiState.previewCache.set(validFilter, processedFrames);
     uiState.filteredFrames = processedFrames;
     renderCapturedFrames(processedFrames);
-    releaseFilteredFrames(previousFiltered);
 
     if (persist && uiState.sessionId) {
       await syncSessionUpdate({ selectedFilter: validFilter });
@@ -607,7 +811,7 @@ async function applyFilterPreview(filterId, options = {}) {
 }
 
 /**
- * Compose and download the final Warm Retro photostrip using the selected filter.
+ * Compose (if needed) and save the full-resolution Warm Retro photostrip across desktop & mobile.
  */
 async function downloadComposedStrip() {
   if (isActiveSessionExpired()) {
@@ -620,46 +824,100 @@ async function downloadComposedStrip() {
     return;
   }
 
+  if (uiState.isDownloading) {
+    return;
+  }
+
   const downloadBtn = document.getElementById('btn-download');
   const originalText = downloadBtn?.textContent ?? 'Download';
+  uiState.isDownloading = true;
   if (downloadBtn instanceof HTMLButtonElement) {
     downloadBtn.disabled = true;
-    downloadBtn.textContent = 'Preparing Strip…';
   }
 
   try {
-    const strip = await composePhotoboothStrip(uiState.capturedFrames, {
-      filter: uiState.selectedFilter,
+    let strip =
+      uiState.composedStrip && uiState.composedStrip.filter === uiState.selectedFilter
+        ? uiState.composedStrip
+        : null;
+
+    if (!strip) {
+      if (downloadBtn instanceof HTMLButtonElement) {
+        downloadBtn.textContent = 'Preparing Strip…';
+      }
+      strip = await prepareComposedStrip(uiState.selectedFilter);
+    }
+
+    if (!strip) {
+      return;
+    }
+
+    const saveResult = await saveStripToDevice({
+      blob: strip.blob,
+      objectUrl: strip.objectUrl,
+      fileName: strip.fileName,
     });
 
-    if (uiState.downloadCleanupTimerId !== null) {
-      window.clearTimeout(uiState.downloadCleanupTimerId);
-      uiState.downloadCleanupTimerId = null;
+    if (saveResult.method === 'web-share') {
+      hideDownloadFallback();
+      showToast('Photostrip ready to save or share.');
+    } else if (saveResult.method === 'share-cancelled') {
+      // User dismissed share sheet; show subtle fallback so they can still save if desired.
+      showDownloadFallback(strip, {
+        showImage: true,
+        canShare: saveResult.canShare,
+        noteText: 'Tap Share / Save Image or press and hold the strip below to save.',
+      });
+    } else if (saveResult.method === 'anchor-download') {
+      if (saveResult.showFallback) {
+        showDownloadFallback(strip, {
+          showImage: false,
+          canShare: saveResult.canShare,
+          noteText:
+            'Download started. If your mobile browser did not save it, tap Share / Save or Open Strip Image:',
+        });
+      }
+      showToast('Photostrip download started.');
+    } else {
+      showDownloadFallback(strip, {
+        showImage: true,
+        canShare: saveResult.canShare,
+        noteText: 'Press and hold the strip image to Save to Photos, or tap Open Strip Image:',
+      });
+      showToast('Tap and hold the strip image or use Open Strip Image to save.');
     }
-    if (uiState.pendingDownloadUrl) {
-      revokeObjectUrlSafe(uiState.pendingDownloadUrl);
-    }
-
-    uiState.pendingDownloadUrl = strip.objectUrl;
-
-    const link = document.createElement('a');
-    link.href = strip.objectUrl;
-    link.download = `snapbooth-strip-${uiState.selectedFilter}.png`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-
-    uiState.downloadCleanupTimerId = window.setTimeout(() => {
-      revokeObjectUrlSafe(uiState.pendingDownloadUrl);
-      uiState.pendingDownloadUrl = null;
-      uiState.downloadCleanupTimerId = null;
-    }, 1500);
   } catch {
-    showToast('Unable to export the photostrip. Please try again.');
+    showToast('Unable to save the photostrip right now. Please try again.');
   } finally {
+    uiState.isDownloading = false;
     if (downloadBtn instanceof HTMLButtonElement) {
       downloadBtn.disabled = false;
       downloadBtn.textContent = originalText;
+    }
+  }
+}
+
+/**
+ * Trigger Web Share directly from the fallback button inside a fresh user gesture.
+ */
+async function triggerFallbackShare() {
+  const strip = uiState.composedStrip;
+  if (!strip) {
+    return;
+  }
+  const file = buildShareFile(strip.blob, strip.fileName);
+  if (!canShareFile(file)) {
+    showToast('Sharing is unavailable here — tap Open Strip Image or press and hold the image.');
+    return;
+  }
+  try {
+    await navigator.share({
+      files: [file],
+      title: 'SnapBooth Photostrip',
+    });
+  } catch (error) {
+    if (error?.name !== 'AbortError') {
+      showToast('Unable to open share sheet — tap Open Strip Image or press and hold to save.');
     }
   }
 }
@@ -692,6 +950,7 @@ async function restoreStoredSession() {
     uiState.sessionId = stored.sessionId;
     uiState.sessionExpiresAt = stored.expiresAt;
     uiState.capturedFrames = hydratedFrames;
+    uiState.previewBaseFrames = await buildPreviewBaseFrames(hydratedFrames);
     updateCaptureProgress(hydratedFrames.length);
 
     await applyFilterPreview(stored.selectedFilter, { persist: false });
@@ -764,6 +1023,10 @@ function bindUiEvents() {
 
   document.getElementById('btn-download')?.addEventListener('click', () => {
     void downloadComposedStrip();
+  });
+
+  document.getElementById('btn-share-fallback')?.addEventListener('click', () => {
+    void triggerFallbackShare();
   });
 
   document.getElementById('btn-new-session')?.addEventListener('click', () => {

@@ -1,10 +1,11 @@
 /**
  * Photo processing module.
- * Applies non-destructive Canvas API filters to captured frames in browser memory
- * and composes the final Warm Retro photobooth strip using the selected filter.
+ * Applies fast, non-destructive Canvas API filters in browser memory using downscaled
+ * preview buffers for instant mobile switching while preserving full-resolution originals
+ * for final photostrip composition.
  */
 
-import { revokeObjectUrlSafe } from './utils.js';
+import { nextAnimationFrame, revokeObjectUrlSafe } from './utils.js';
 
 /** @type {ReadonlyArray<{ id: string, label: string }>} */
 export const FILTER_OPTIONS = Object.freeze([
@@ -18,6 +19,22 @@ export const FILTER_OPTIONS = Object.freeze([
 
 /** @type {readonly string[]} */
 export const SUPPORTED_FILTERS = Object.freeze(FILTER_OPTIONS.map((option) => option.id));
+
+const PREVIEW_MAX_WIDTH = 480;
+
+/**
+ * Precomputed 256-entry tonal S-curve lookup table for Classic B&W to avoid per-pixel Math.sin().
+ */
+const CLASSIC_BW_LUT = (() => {
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v += 1) {
+    const norm = v / 255;
+    const curved = norm + 0.08 * Math.sin(norm * Math.PI * 2 - Math.PI) * -1;
+    const mapped = curved * 255 * 1.04 - 4;
+    lut[v] = mapped <= 0 ? 0 : mapped >= 255 ? 255 : mapped | 0;
+  }
+  return lut;
+})();
 
 /**
  * Look up the display label for a validated filter identifier.
@@ -54,12 +71,118 @@ function deterministicGrain(index, seed) {
   let x = (index + 1) * 374761393 + seed * 668265263;
   x = (x ^ (x >>> 13)) * 1274126177;
   x = x ^ (x >>> 16);
-  return ((x & 0xffff) / 32767.5) - 1;
+  return (x & 0xffff) / 32767.5 - 1;
+}
+
+function applyVintageFilmLoop(data) {
+  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+    let r = (data[i] - 128) * 0.90 + 132;
+    let g = (data[i + 1] - 128) * 0.90 + 131;
+    let b = (data[i + 2] - 128) * 0.90 + 127;
+
+    const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
+    r = midLum + (r - midLum) * 0.82;
+    g = midLum + (g - midLum) * 0.82;
+    b = midLum + (b - midLum) * 0.82;
+
+    const hw = midLum > 90 ? (midLum - 90) / 165 : 0;
+    const grain = deterministicGrain(p, 17) * 6.5;
+
+    data[i] = clampByte(r + 10 * hw + 4 + grain);
+    data[i + 1] = clampByte(g + 5 * hw + 2 + grain);
+    data[i + 2] = clampByte(b - 9 * hw + grain);
+  }
+}
+
+function applyClassicBwLoop(data) {
+  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+    const base = (0.32 * data[i] + 0.57 * data[i + 1] + 0.11 * data[i + 2]) | 0;
+    const gray = clampByte(CLASSIC_BW_LUT[base] + deterministicGrain(p, 29) * 2.5);
+    data[i] = gray;
+    data[i + 1] = gray;
+    data[i + 2] = gray;
+  }
+}
+
+function applyPortraLoop(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    let r = (data[i] - 128) * 0.93 + 131;
+    let g = (data[i + 1] - 128) * 0.93 + 129;
+    let b = (data[i + 2] - 128) * 0.93 + 126;
+
+    const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
+    r = midLum + (r - midLum) * 0.93 + 6;
+    g = midLum + (g - midLum) * 0.93 + 2.5;
+    b = midLum + (b - midLum) * 0.93 - 5;
+
+    data[i] = clampByte(r);
+    data[i + 1] = clampByte(g);
+    data[i + 2] = clampByte(b);
+  }
+}
+
+function applyDisposableCameraLoop(data, width, height) {
+  const halfW = width * 0.5 || 1;
+  const halfH = height * 0.5 || 1;
+  const invHalfW = 1 / halfW;
+  const invHalfH = 1 / halfH;
+
+  let i = 0;
+  let p = 0;
+  for (let y = 0; y < height; y += 1) {
+    const dy = (y - halfH) * invHalfH;
+    const dySq = dy * dy;
+    for (let x = 0; x < width; x += 1) {
+      const dx = (x - halfW) * invHalfW;
+      const distSq = dx * dx + dySq;
+      const flashFactor = 1.09 - 0.16 * (distSq > 1.4 ? 1.4 : distSq);
+
+      let r = (data[i] - 128) * 1.06 + 130;
+      let g = (data[i + 1] - 128) * 1.06 + 129;
+      let b = (data[i + 2] - 128) * 1.06 + 126;
+
+      const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = (midLum + (r - midLum) * 1.04) * flashFactor + 5;
+      g = (midLum + (g - midLum) * 1.04) * flashFactor + 4;
+      b = (midLum + (b - midLum) * 1.04) * flashFactor - 2;
+
+      const grain = deterministicGrain(p, 43) * 8.5;
+      data[i] = clampByte(r + grain);
+      data[i + 1] = clampByte(g + grain);
+      data[i + 2] = clampByte(b + grain);
+
+      i += 4;
+      p += 1;
+    }
+  }
+}
+
+function applySoftDreamLoop(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    const rawR = data[i];
+    const rawG = data[i + 1];
+    const rawB = data[i + 2];
+    const lum = 0.299 * rawR + 0.587 * rawG + 0.114 * rawB;
+
+    let r = (rawR - 128) * 0.85 + 136;
+    let g = (rawG - 128) * 0.85 + 135;
+    let b = (rawB - 128) * 0.85 + 135;
+
+    const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
+    r = midLum + (r - midLum) * 0.84;
+    g = midLum + (g - midLum) * 0.84;
+    b = midLum + (b - midLum) * 0.84;
+
+    const airyGlow = lum > 70 ? (lum - 70) / 185 : 0;
+    data[i] = clampByte(r + 7 + 5 * airyGlow);
+    data[i + 1] = clampByte(g + 4 + 4 * airyGlow);
+    data[i + 2] = clampByte(b + 5 + 6 * airyGlow);
+  }
 }
 
 /**
  * Apply a balanced photographic filter directly to RGBA ImageData pixels.
- * Modifies imageData.data in place without external dependencies.
+ * Dispatches once per image into tight specialized loops for fast mobile execution.
  * @param {{ data: Uint8ClampedArray, width: number, height: number }} imageData
  * @param {string} filterId
  */
@@ -68,124 +191,29 @@ export function applyPixelFilter(imageData, filterId) {
     return;
   }
 
-  const { data, width, height } = imageData;
-  const totalPixels = width * height;
-  const halfW = width * 0.5 || 1;
-  const halfH = height * 0.5 || 1;
-
-  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
-    let r = data[i];
-    let g = data[i + 1];
-    let b = data[i + 2];
-
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-
-    if (filterId === 'vintage-film') {
-      // Slightly reduced contrast + lifted shadows + faded color + warm highlights + subtle grain
-      r = (r - 128) * 0.90 + 132;
-      g = (g - 128) * 0.90 + 131;
-      b = (b - 128) * 0.90 + 127;
-
-      const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = 0.82;
-      r = midLum + (r - midLum) * sat;
-      g = midLum + (g - midLum) * sat;
-      b = midLum + (b - midLum) * sat;
-
-      const highlightWeight = Math.max(0, (midLum - 90) / 165);
-      r += 10 * highlightWeight + 4;
-      g += 5 * highlightWeight + 2;
-      b -= 9 * highlightWeight;
-
-      const grain = deterministicGrain(p, 17) * 6.5;
-      r += grain;
-      g += grain;
-      b += grain;
-    } else if (filterId === 'classic-bw') {
-      // Rich portrait-friendly monochrome with balanced highlights and shadows
-      let gray = 0.32 * r + 0.57 * g + 0.11 * b;
-      const norm = gray / 255;
-      // Gentle filmic S-curve without crushing blacks or blowing skin highlights
-      const curved = norm + 0.08 * Math.sin(norm * Math.PI * 2 - Math.PI) * -1;
-      gray = clampByte(curved * 255 * 1.04 - 4);
-      const subtleGrain = deterministicGrain(p, 29) * 2.5;
-      gray = clampByte(gray + subtleGrain);
-      r = gray;
-      g = gray;
-      b = gray;
-    } else if (filterId === 'portra') {
-      // Natural skin tones, warm undertones, soft contrast, smooth highlight roll-off
-      r = (r - 128) * 0.93 + 131;
-      g = (g - 128) * 0.93 + 129;
-      b = (b - 128) * 0.93 + 126;
-
-      const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = 0.93;
-      r = midLum + (r - midLum) * sat;
-      g = midLum + (g - midLum) * sat;
-      b = midLum + (b - midLum) * sat;
-
-      // Gentle warm undertone preserving natural complexion
-      r += 6;
-      g += 2.5;
-      b -= 5;
-    } else if (filterId === 'disposable-camera') {
-      // Nostalgic 90s color, slightly stronger center flash + edge falloff, subtle grain
-      const px = p % width;
-      const py = (p / width) | 0;
-      const dx = (px - halfW) / halfW;
-      const dy = (py - halfH) / halfH;
-      const distSq = Math.min(1.4, dx * dx + dy * dy);
-      const flashFactor = 1.09 - 0.16 * distSq;
-
-      r = (r - 128) * 1.06 + 130;
-      g = (g - 128) * 1.06 + 129;
-      b = (b - 128) * 1.06 + 126;
-
-      const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = 1.04;
-      r = midLum + (r - midLum) * sat;
-      g = midLum + (g - midLum) * sat;
-      b = midLum + (b - midLum) * sat;
-
-      // Subtle nostalgic green-warm film tint + flash illumination
-      r = r * flashFactor + 5;
-      g = g * flashFactor + 4;
-      b = b * flashFactor - 2;
-
-      const grain = deterministicGrain(p, 43) * 8.5;
-      r += grain;
-      g += grain;
-      b += grain;
-    } else if (filterId === 'soft-dream') {
-      // Pastel tones, lifted shadows, gentle highlights, soft contrast
-      r = (r - 128) * 0.85 + 136;
-      g = (g - 128) * 0.85 + 135;
-      b = (b - 128) * 0.85 + 135;
-
-      const midLum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const sat = 0.84;
-      r = midLum + (r - midLum) * sat;
-      g = midLum + (g - midLum) * sat;
-      b = midLum + (b - midLum) * sat;
-
-      const airyGlow = Math.max(0, (lum - 70) / 185);
-      r += 7 + 5 * airyGlow;
-      g += 4 + 4 * airyGlow;
-      b += 5 + 6 * airyGlow;
-    }
-
-    data[i] = clampByte(r);
-    data[i + 1] = clampByte(g);
-    data[i + 2] = clampByte(b);
+  switch (filterId) {
+    case 'vintage-film':
+      applyVintageFilmLoop(imageData.data);
+      break;
+    case 'classic-bw':
+      applyClassicBwLoop(imageData.data);
+      break;
+    case 'portra':
+      applyPortraLoop(imageData.data);
+      break;
+    case 'disposable-camera':
+      applyDisposableCameraLoop(imageData.data, imageData.width, imageData.height);
+      break;
+    case 'soft-dream':
+      applySoftDreamLoop(imageData.data);
+      break;
+    default:
+      break;
   }
-
-  // Keep reference to totalPixels only for clarity if needed; no extra allocations.
-  void totalPixels;
 }
 
 /**
- * Encode an HTMLCanvasElement into a Blob with PNG fallback.
+ * Encode an HTMLCanvasElement into a Blob asynchronously with PNG fallback.
  * @param {HTMLCanvasElement} canvas
  * @param {string} mimeType
  * @param {number} quality
@@ -319,7 +347,145 @@ export async function captureVideoFrame(videoEl, options = {}) {
 }
 
 /**
- * Render a non-destructive filtered copy of a single preserved original frame.
+ * Build downscaled ImageData buffers once per session for fast mobile filter previews,
+ * leaving the original full-resolution Blobs completely untouched.
+ * @param {Array<{ blob: Blob, width: number, height: number, capturedAt: number }>} originalFrames
+ * @param {{ maxWidth?: number }} [options]
+ * @returns {Promise<Array<{ width: number, height: number, data: Uint8ClampedArray, capturedAt: number }>>}
+ */
+export async function buildPreviewBaseFrames(originalFrames, options = {}) {
+  if (!Array.isArray(originalFrames) || originalFrames.length === 0) {
+    return [];
+  }
+
+  const maxWidth = options.maxWidth ?? PREVIEW_MAX_WIDTH;
+  const previewBases = [];
+
+  for (const frame of originalFrames) {
+    const decoded = await decodeBlobForCanvas(frame.blob);
+    const srcW = frame.width || decoded.width;
+    const srcH = frame.height || decoded.height;
+    const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+    const width = Math.max(1, Math.round(srcW * scale));
+    const height = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+    if (!ctx) {
+      decoded.release();
+      canvas.width = 0;
+      canvas.height = 0;
+      throw new Error('Unable to acquire 2D Canvas context for preview scaling.');
+    }
+
+    try {
+      ctx.drawImage(decoded.source, 0, 0, width, height);
+      const imageData = ctx.getImageData(0, 0, width, height);
+      previewBases.push({
+        width,
+        height,
+        data: new Uint8ClampedArray(imageData.data),
+        capturedAt: frame.capturedAt,
+      });
+    } finally {
+      decoded.release();
+      ctx.clearRect(0, 0, width, height);
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  return previewBases;
+}
+
+/**
+ * Render filtered preview frames from pre-decoded downscaled buffers, yielding between frames
+ * via requestAnimationFrame so rapid filter switching never freezes the mobile UI.
+ * @param {Array<{ width: number, height: number, data: Uint8ClampedArray, capturedAt: number }>} previewBaseFrames
+ * @param {Array<{ blob: Blob, objectUrl: string, width: number, height: number, capturedAt: number }>} originalFrames
+ * @param {string} filterId
+ * @param {{ isCancelled?: () => boolean }} [options]
+ * @returns {Promise<Array<{ blob: Blob, objectUrl: string, width: number, height: number, capturedAt: number, filter: string, isOriginalAlias: boolean }>>}
+ */
+export async function applyFilterToPreviewFrames(previewBaseFrames, originalFrames, filterId, options = {}) {
+  const safeFilter = SUPPORTED_FILTERS.includes(filterId) ? filterId : 'original';
+
+  if (safeFilter === 'original') {
+    return originalFrames.map((frame) => ({
+      ...frame,
+      filter: 'original',
+      isOriginalAlias: true,
+    }));
+  }
+
+  if (!Array.isArray(previewBaseFrames) || previewBaseFrames.length === 0) {
+    return applyFilterToFrames(originalFrames, safeFilter, options);
+  }
+
+  const results = [];
+  const canvas = document.createElement('canvas');
+
+  try {
+    for (let index = 0; index < previewBaseFrames.length; index += 1) {
+      if (options.isCancelled?.()) {
+        releaseFilteredFrames(results);
+        return [];
+      }
+
+      const base = previewBaseFrames[index];
+      canvas.width = base.width;
+      canvas.height = base.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Unable to acquire 2D Canvas context for preview filter.');
+      }
+
+      const workingPixels = new Uint8ClampedArray(base.data);
+      const imageData =
+        typeof ImageData === 'function'
+          ? new ImageData(workingPixels, base.width, base.height)
+          : { data: workingPixels, width: base.width, height: base.height };
+
+      applyPixelFilter(imageData, safeFilter);
+      ctx.putImageData(imageData, 0, 0);
+
+      const blob = await canvasToBlob(canvas, 'image/jpeg', 0.88);
+      if (options.isCancelled?.()) {
+        releaseFilteredFrames(results);
+        return [];
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      results.push({
+        blob,
+        objectUrl,
+        width: base.width,
+        height: base.height,
+        capturedAt: base.capturedAt,
+        filter: safeFilter,
+        isOriginalAlias: false,
+      });
+
+      if (index < previewBaseFrames.length - 1) {
+        await nextAnimationFrame();
+      }
+    }
+
+    return results;
+  } catch (error) {
+    releaseFilteredFrames(results);
+    throw error;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/**
+ * Render a non-destructive full-resolution filtered copy of a single preserved original frame.
  * Returns the original frame untouched when filterId is 'original'.
  * @param {{ blob: Blob, objectUrl: string, width: number, height: number, capturedAt: number }} originalFrame
  * @param {string} filterId
@@ -382,8 +548,8 @@ export async function applyFilterToFrame(originalFrame, filterId, options = {}) 
 }
 
 /**
- * Apply the selected filter consistently across all preserved original frames.
- * Processes sequentially to minimize peak mobile Canvas memory usage.
+ * Apply the selected filter consistently across all preserved full-resolution original frames.
+ * Processes sequentially and yields cleanly to minimize mobile Canvas memory spikes and UI jank.
  * @param {Array<{ blob: Blob, objectUrl: string, width: number, height: number, capturedAt: number }>} originalFrames
  * @param {string} filterId
  * @param {{ isCancelled?: () => boolean }} [options]
@@ -396,13 +562,16 @@ export async function applyFilterToFrames(originalFrames, filterId, options = {}
 
   const results = [];
   try {
-    for (const frame of originalFrames) {
+    for (let i = 0; i < originalFrames.length; i += 1) {
       if (options.isCancelled?.()) {
         releaseFilteredFrames(results);
         return [];
       }
-      const processed = await applyFilterToFrame(frame, filterId);
+      const processed = await applyFilterToFrame(originalFrames[i], filterId);
       results.push(processed);
+      if (i < originalFrames.length - 1 && filterId !== 'original') {
+        await nextAnimationFrame();
+      }
     }
     return results;
   } catch (error) {
@@ -491,7 +660,8 @@ function drawCoverImage(ctx, source, srcWidth, srcHeight, dx, dy, dWidth, dHeigh
 }
 
 /**
- * Compose a Warm Retro 4-frame photobooth strip using the selected filter applied to the preserved originals.
+ * Compose a high-resolution Warm Retro 4-frame photobooth strip using the selected filter
+ * applied to the preserved full-resolution original photographs.
  * @param {Array<{ blob: Blob, objectUrl: string, width: number, height: number, capturedAt: number }>} originalFrames
  * @param {{ filter?: string, mimeType?: string, quality?: number }} [options]
  * @returns {Promise<{ blob: Blob, objectUrl: string, width: number, height: number, filter: string }>}
@@ -507,13 +677,13 @@ export async function composePhotoboothStrip(originalFrames, options = {}) {
   const mimeType = options.mimeType ?? 'image/png';
   const quality = options.quality ?? 0.94;
 
-  const stripWidth = 640;
-  const paddingX = 32;
-  const paddingTop = 32;
+  const stripWidth = 800;
+  const paddingX = 40;
+  const paddingTop = 40;
   const frameWidth = stripWidth - paddingX * 2;
   const frameHeight = Math.round((frameWidth * 3) / 4);
-  const frameGap = 20;
-  const footerHeight = 112;
+  const frameGap = 24;
+  const footerHeight = 136;
   const frameCount = Math.min(4, originalFrames.length);
   const stripHeight =
     paddingTop + frameCount * frameHeight + Math.max(0, frameCount - 1) * frameGap + footerHeight;
@@ -564,7 +734,7 @@ export async function composePhotoboothStrip(originalFrames, options = {}) {
     }
 
     // Hairline divider and SnapBooth stamp footer
-    const dividerY = stripHeight - footerHeight + 22;
+    const dividerY = stripHeight - footerHeight + 26;
     stripCtx.strokeStyle = '#DED2BE';
     stripCtx.lineWidth = 1.5;
     stripCtx.beginPath();
@@ -574,15 +744,15 @@ export async function composePhotoboothStrip(originalFrames, options = {}) {
 
     stripCtx.fillStyle = '#30251F';
     stripCtx.textAlign = 'center';
-    stripCtx.font = 'bold 28px Georgia, "Palatino Linotype", serif';
-    stripCtx.fillText('SnapBooth', stripWidth * 0.5, dividerY + 40);
+    stripCtx.font = 'bold 34px Georgia, "Palatino Linotype", serif';
+    stripCtx.fillText('SnapBooth', stripWidth * 0.5, dividerY + 48);
 
     stripCtx.fillStyle = '#6B5A50';
-    stripCtx.font = '14px ui-monospace, "Cascadia Mono", Consolas, monospace';
+    stripCtx.font = '16px ui-monospace, "Cascadia Mono", Consolas, monospace';
     stripCtx.fillText(
       `${getFilterLabel(safeFilter).toUpperCase()}  \u00B7  ${frameCount} FRAMES`,
       stripWidth * 0.5,
-      dividerY + 68
+      dividerY + 82
     );
 
     const blob = await canvasToBlob(stripCanvas, mimeType, quality);
