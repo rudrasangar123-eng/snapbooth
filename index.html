@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="referrer" content="no-referrer">
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' mediastream:; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none';"
+  >
+  <title>SnapBooth — Private Analog Photobooth</title>
+  <link rel="stylesheet" href="./css/styles.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <div class="booth-shell">
+    <header class="booth-header">
+      <button type="button" class="brand-mark" data-nav-target="landing" aria-label="SnapBooth home">
+        <span class="brand-emblem" aria-hidden="true">SB</span>
+        <span class="brand-text">SnapBooth</span>
+      </button>
+
+      <nav class="stage-nav" aria-label="Photobooth steps">
+        <button type="button" class="stage-nav-item" data-nav-target="landing" aria-current="step">
+          <span class="stage-num">01</span>
+          <span class="stage-label">Welcome</span>
+        </button>
+        <button type="button" class="stage-nav-item" data-nav-target="camera">
+          <span class="stage-num">02</span>
+          <span class="stage-label">Camera</span>
+        </button>
+        <button type="button" class="stage-nav-item" data-nav-target="preview">
+          <span class="stage-num">03</span>
+          <span class="stage-label">Preview</span>
+        </button>
+        <button type="button" class="stage-nav-item" data-nav-target="result">
+          <span class="stage-num">04</span>
+          <span class="stage-label">Result</span>
+        </button>
+      </nav>
+    </header>
+
+    <main class="booth-main" id="app-root">
+      <!-- 1. LANDING SCREEN -->
+      <section
+        class="screen screen-landing"
+        id="screen-landing"
+        data-screen="landing"
+        aria-labelledby="landing-title"
+      >
+        <div class="landing-card">
+          <div class="corner-mark corner-tl" aria-hidden="true"></div>
+          <div class="corner-mark corner-tr" aria-hidden="true"></div>
+          <div class="corner-mark corner-bl" aria-hidden="true"></div>
+          <div class="corner-mark corner-br" aria-hidden="true"></div>
+
+          <div class="landing-grid">
+            <div class="landing-copy">
+              <p class="eyebrow-stamp">Model No. 04 &middot; Private Analog Booth</p>
+              <h1 class="landing-title" id="landing-title">SnapBooth</h1>
+              <p class="landing-tagline">
+                Four unhurried frames. Classic darkroom warmth. Keepsake strips made quietly right where you are.
+              </p>
+
+              <div class="landing-actions">
+                <button type="button" class="btn btn-primary btn-lg" id="btn-start-booth">
+                  Start Photobooth
+                </button>
+              </div>
+
+              <p class="privacy-note">
+                <svg class="inline-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm0 10.99h6c-.47 3.74-2.85 7.12-6 8.21V13H6V6.3l6-2.25v8.94z" />
+                </svg>
+                <span>
+                  Your photos stay strictly on this device. Nothing is uploaded, and temporary sessions clear after 24 hours.
+                </span>
+              </p>
+            </div>
+
+            <aside class="landing-keepsake" aria-hidden="true">
+              <div class="sample-strip">
+                <div class="sample-frame sample-frame-1">
+                  <span class="sample-caption">01</span>
+                </div>
+                <div class="sample-frame sample-frame-2">
+                  <span class="sample-caption">02</span>
+                </div>
+                <div class="sample-frame sample-frame-3">
+                  <span class="sample-caption">03</span>
+                </div>
+                <div class="sample-frame sample-frame-4">
+                  <span class="sample-caption">04</span>
+                </div>
+                <div class="sample-strip-footer">
+                  <span>SNAPBOOTH</span>
+                  <span>SERIES IV</span>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. CAMERA SCREEN -->
+      <section
+        class="screen screen-camera"
+        id="screen-camera"
+        data-screen="camera"
+        aria-labelledby="camera-title"
+        hidden
+      >
+        <div class="stage-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow-stamp">Session Capture</p>
+              <h2 class="panel-title" id="camera-title">Step Into the Frame</h2>
+            </div>
+
+            <div class="progress-readout" aria-live="polite">
+              <span class="progress-label">Captured</span>
+              <span class="progress-count" id="capture-counter">0/4</span>
+              <div class="progress-pips" id="capture-pips" aria-hidden="true">
+                <span class="pip"></span>
+                <span class="pip"></span>
+                <span class="pip"></span>
+                <span class="pip"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="viewfinder-wrap">
+            <div class="viewfinder-frame" id="viewfinder-frame" aria-label="Camera preview">
+              <video id="camera-video" class="camera-video" autoplay playsinline muted hidden></video>
+              <div class="camera-flash" id="camera-flash" aria-hidden="true"></div>
+
+              <div class="vf-corner vf-tl" aria-hidden="true"></div>
+              <div class="vf-corner vf-tr" aria-hidden="true"></div>
+              <div class="vf-corner vf-bl" aria-hidden="true"></div>
+              <div class="vf-corner vf-br" aria-hidden="true"></div>
+
+              <div class="vf-top-meta">
+                <span class="vf-badge" id="camera-status-badge">Viewfinder Preview</span>
+                <span class="vf-spec">4 : 3 &middot; Portrait Studio</span>
+              </div>
+
+              <div class="vf-center" id="camera-overlay">
+                <div class="countdown-ring" id="countdown-ring" aria-label="Countdown">
+                  <span class="countdown-value" id="countdown-display">3</span>
+                </div>
+                <p class="vf-placeholder-label" id="camera-status-message">
+                  Preparing camera preview&hellip;
+                </p>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-retry-camera" hidden>
+                  Retry Camera
+                </button>
+              </div>
+
+              <div class="vf-reticle" aria-hidden="true"></div>
+            </div>
+          </div>
+
+          <p class="visitor-instructions" id="camera-instructions">
+            Center yourself in soft light and look toward the lens. Press <strong>Capture</strong> to start a 4-photo session with a 3-second countdown per frame.
+          </p>
+
+          <div class="panel-actions">
+            <button type="button" class="btn btn-secondary" id="btn-cancel-camera">
+              Cancel
+            </button>
+            <button type="button" class="btn btn-primary btn-lg" id="btn-capture">
+              Capture
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. PHOTO PREVIEW SCREEN -->
+      <section
+        class="screen screen-preview"
+        id="screen-preview"
+        data-screen="preview"
+        aria-labelledby="preview-title"
+        hidden
+      >
+        <div class="stage-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow-stamp">Darkroom Review</p>
+              <h2 class="panel-title" id="preview-title">Review Your Four Frames</h2>
+            </div>
+            <p class="panel-note">Choose a warm analog tone below and preview your strip.</p>
+          </div>
+
+          <div class="preview-workspace" id="preview-filter-scope" data-filter="original">
+            <div class="preview-left">
+              <div class="frames-grid" aria-label="Captured photo frames">
+                <figure class="photo-card">
+                  <div class="photo-placeholder tone-1">
+                    <img class="captured-frame-img" data-frame-slot="0" alt="Captured pose one" hidden>
+                    <span class="frame-tag">FRAME 01</span>
+                    <div class="silhouette-art" aria-hidden="true"></div>
+                  </div>
+                  <figcaption class="photo-caption">Pose One</figcaption>
+                </figure>
+
+                <figure class="photo-card">
+                  <div class="photo-placeholder tone-2">
+                    <img class="captured-frame-img" data-frame-slot="1" alt="Captured pose two" hidden>
+                    <span class="frame-tag">FRAME 02</span>
+                    <div class="silhouette-art" aria-hidden="true"></div>
+                  </div>
+                  <figcaption class="photo-caption">Pose Two</figcaption>
+                </figure>
+
+                <figure class="photo-card">
+                  <div class="photo-placeholder tone-3">
+                    <img class="captured-frame-img" data-frame-slot="2" alt="Captured pose three" hidden>
+                    <span class="frame-tag">FRAME 03</span>
+                    <div class="silhouette-art" aria-hidden="true"></div>
+                  </div>
+                  <figcaption class="photo-caption">Pose Three</figcaption>
+                </figure>
+
+                <figure class="photo-card">
+                  <div class="photo-placeholder tone-4">
+                    <img class="captured-frame-img" data-frame-slot="3" alt="Captured pose four" hidden>
+                    <span class="frame-tag">FRAME 04</span>
+                    <div class="silhouette-art" aria-hidden="true"></div>
+                  </div>
+                  <figcaption class="photo-caption">Pose Four</figcaption>
+                </figure>
+              </div>
+
+              <div class="filter-section">
+                <p class="filter-heading" id="filter-group-label">Film Tone &amp; Filters</p>
+                <div class="filter-pills" id="filter-pills" role="group" aria-labelledby="filter-group-label">
+                  <button type="button" class="filter-pill is-active" data-filter-option="original" aria-pressed="true">
+                    Original
+                  </button>
+                  <button type="button" class="filter-pill" data-filter-option="vintage-film" aria-pressed="false">
+                    Vintage Film
+                  </button>
+                  <button type="button" class="filter-pill" data-filter-option="classic-bw" aria-pressed="false">
+                    Classic B&amp;W
+                  </button>
+                  <button type="button" class="filter-pill" data-filter-option="portra" aria-pressed="false">
+                    Portra
+                  </button>
+                  <button type="button" class="filter-pill" data-filter-option="disposable-camera" aria-pressed="false">
+                    Disposable Camera
+                  </button>
+                  <button type="button" class="filter-pill" data-filter-option="soft-dream" aria-pressed="false">
+                    Soft Dream
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <aside class="strip-column" aria-label="Photobooth strip preview">
+              <p class="strip-column-label">Strip Preview</p>
+              <div class="photostrip-card">
+                <div class="photostrip-frame tone-1">
+                  <img class="captured-frame-img" data-frame-slot="0" alt="Strip frame one" hidden>
+                  <span class="strip-index">01</span>
+                </div>
+                <div class="photostrip-frame tone-2">
+                  <img class="captured-frame-img" data-frame-slot="1" alt="Strip frame two" hidden>
+                  <span class="strip-index">02</span>
+                </div>
+                <div class="photostrip-frame tone-3">
+                  <img class="captured-frame-img" data-frame-slot="2" alt="Strip frame three" hidden>
+                  <span class="strip-index">03</span>
+                </div>
+                <div class="photostrip-frame tone-4">
+                  <img class="captured-frame-img" data-frame-slot="3" alt="Strip frame four" hidden>
+                  <span class="strip-index">04</span>
+                </div>
+                <div class="photostrip-stamp">
+                  <span class="stamp-brand">SnapBooth</span>
+                  <span class="stamp-meta" id="preview-filter-label">Original</span>
+                </div>
+              </div>
+            </aside>
+          </div>
+
+          <div class="panel-actions">
+            <button type="button" class="btn btn-secondary" id="btn-retake">
+              Retake
+            </button>
+            <button type="button" class="btn btn-primary btn-lg" id="btn-continue-result">
+              Continue
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. FINAL RESULT SCREEN -->
+      <section
+        class="screen screen-result"
+        id="screen-result"
+        data-screen="result"
+        aria-labelledby="result-title"
+        hidden
+      >
+        <div class="stage-panel result-panel">
+          <div class="panel-header result-header">
+            <div>
+              <p class="eyebrow-stamp">Keepsake Ready</p>
+              <h2 class="panel-title" id="result-title">Your Photobooth Strip</h2>
+            </div>
+            <p class="panel-note">Stored temporarily on your device only. Auto-expires in 24 hours.</p>
+          </div>
+
+          <div class="result-stage" id="result-filter-scope" data-filter="original">
+            <div class="photostrip-card photostrip-card--hero" aria-label="Finished photostrip preview">
+              <div class="photostrip-frame tone-1">
+                <img class="captured-frame-img" data-frame-slot="0" alt="Finished strip frame one" hidden>
+                <span class="strip-index">01</span>
+                <div class="silhouette-art" aria-hidden="true"></div>
+              </div>
+              <div class="photostrip-frame tone-2">
+                <img class="captured-frame-img" data-frame-slot="1" alt="Finished strip frame two" hidden>
+                <span class="strip-index">02</span>
+                <div class="silhouette-art" aria-hidden="true"></div>
+              </div>
+              <div class="photostrip-frame tone-3">
+                <img class="captured-frame-img" data-frame-slot="2" alt="Finished strip frame three" hidden>
+                <span class="strip-index">03</span>
+                <div class="silhouette-art" aria-hidden="true"></div>
+              </div>
+              <div class="photostrip-frame tone-4">
+                <img class="captured-frame-img" data-frame-slot="3" alt="Finished strip frame four" hidden>
+                <span class="strip-index">04</span>
+                <div class="silhouette-art" aria-hidden="true"></div>
+              </div>
+              <div class="photostrip-stamp photostrip-stamp--hero">
+                <span class="stamp-brand">SnapBooth</span>
+                <span class="stamp-meta" id="result-filter-label">Original &middot; 4 Frames</span>
+              </div>
+            </div>
+
+            <div class="result-sidebar">
+              <div class="result-card-info">
+                <h3>Finished Strip Preview</h3>
+                <p>
+                  Your four-frame analog keepsake is framed on warm matte stock. Download a copy to keep forever, or clear your session right away.
+                </p>
+              </div>
+
+              <div class="result-actions">
+                <button type="button" class="btn btn-primary btn-lg" id="btn-download">
+                  Download
+                </button>
+                <button type="button" class="btn btn-secondary" id="btn-new-session">
+                  Start New Session
+                </button>
+                <button type="button" class="btn btn-danger-outline" id="btn-delete-photos">
+                  Delete Photos
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div class="ui-toast" id="ui-toast" role="status" aria-live="polite" hidden></div>
+
+    <footer class="booth-footer">
+      <p>SnapBooth &middot; Private local-only photobooth &middot; Photos never leave your device</p>
+    </footer>
+  </div>
+</body>
+</html>
